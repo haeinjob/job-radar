@@ -1,0 +1,8 @@
+# 자동 생성/임시 파일 — 올릴 필요 없음
+.omc/
+__pycache__/
+*.pyc
+public/
+test_out.html
+.DS_Store
+Thumbs.db

@@ -1,0 +1,54 @@
+name: daily-job-radar
+
+# 매일 자동 실행 + 수동 실행 버튼
+on:
+  schedule:
+    - cron: '0 22 * * *'      # 매일 22:00 UTC = 07:00 KST
+  workflow_dispatch:           # Actions 탭에서 "Run workflow" 수동 실행 가능
+
+# GitHub Pages 배포 권한
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 동시 실행 방지
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 파이썬 설치
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 채용공고 수집 (사람인 API)
+        env:
+          SARAMIN_KEY: ${{ secrets.SARAMIN_KEY }}
+        run: python fetch_jobs.py
+
+      - name: Pages 설정
+        uses: actions/configure-pages@v5
+
+      - name: 결과 업로드
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: GitHub Pages 배포
+        id: deployment
+        uses: actions/deploy-pages@v4
