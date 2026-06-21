@@ -1,70 +1,54 @@
 # job-radar — 국내 채용공고 매일 자동 수집 (무료)
 
-> 사람인 오픈 API로 국내 공고를 **매일 아침 자동 수집**하고, 직무 방향별로 정리해 웹페이지로 보여줍니다.
-> GitHub Actions(무료) + GitHub Pages(무료)로 동작 — **내 컴퓨터가 꺼져 있어도** GitHub 서버가 매일 돌립니다. 비용 0원.
+> 국내 채용공고를 **매일 아침 자동 수집**해 직무 방향별로 정리하고 웹페이지로 보여줍니다.
+> GitHub Actions(무료) + GitHub Pages(무료) — **내 컴퓨터가 꺼져 있어도** GitHub 서버가 매일 돌립니다. **비용 0원.**
 
-## 무엇을 보여주나
-- **사람인은 API로 자동 수집** → 직무 6방향(데이터분석가·AI엔지니어·바이오+AI·데이터엔지니어·풀스택·AI데이터검수)별 최신 공고를 "오늘/어제/N일 전" 표시와 함께
-- **잡코리아·원티드·점핏·로켓펀치·인디드·링크드인·직행·인디스워크·BRIC**은 페이지 안에 **직무별 원클릭 검색 버튼**으로 (이 사이트들은 공개 API가 없어 자동수집 대신 버튼 제공)
+## 데이터 소스
+- **기본: 워크넷 채용정보 오픈 API** (공공데이터, 무료, **키 발급이 빠름**) — 인증키 `WORKNET_KEY`
+- 백업: 사람인 오픈 API (`SARAMIN_KEY`, `JOB_SOURCE=saramin`로 전환) — 승인이 늦어 기본 비활성
+- 잡코리아·원티드·점핏·로켓펀치·인디드·링크드인·직행·인디스워크·BRIC은 공개 API가 없어 **직무별 원클릭 검색 버튼**으로 페이지 안에 넣음
 
 ---
 
-## 🚀 한 번만 설정하면 끝 (약 10분)
+## 🚀 한 번만 설정 (약 10분)
 
-### 1단계 — 사람인 API 키 발급 (무료)
-1. https://oapi.saramin.co.kr/join 접속 → 이용신청
-2. 승인 후 로그인하면 **access-key**가 발급됩니다 (하루 500회 무료)
+### 1단계 — 워크넷 인증키 발급 (무료·빠름)
+**둘 중 편한 곳에서 발급** (보통 신청 즉시 ~ 수시간 내):
+- **work.go.kr 오픈API**: 워크넷 로그인 → 오픈API → "채용정보" 활용신청 → 인증키(authKey) 발급
+- 또는 **공공데이터포털**: [data.go.kr 워크넷 채용정보(3038225)](https://www.data.go.kr/data/3038225/openapi.do) → 활용신청 → 인증키
+> 발급된 키를 복사해두세요. (사람인처럼 승인 메일을 오래 안 기다려도 됩니다)
 
-### 2단계 — GitHub 저장소 만들기
-1. github.com에서 새 저장소 생성 (예: `job-radar`, **Public** 권장 — Actions 무료 시간 넉넉)
-2. 이 폴더(`job-radar/`)의 파일들을 그 저장소에 올립니다:
-   ```
-   fetch_jobs.py
-   README.md
-   .github/workflows/daily.yml
-   ```
-   (터미널이 익숙하면)
-   ```bash
-   cd job-radar
-   git init
-   git add .
-   git commit -m "Init: 채용 레이더"
-   git branch -M main
-   git remote add origin https://github.com/haeinjob/job-radar.git
-   git push -u origin main
-   ```
+### 2단계 — GitHub 저장소에 올리기
+이미 `haeinjob/job-radar` 저장소를 만들었으면 파일만 올리면 됩니다:
+```bash
+cd job-radar
+git add .
+git commit -m "워크넷 자동수집으로 전환"
+git push
+```
+(처음이면) `git init` → `git remote add origin https://github.com/haeinjob/job-radar.git` → `git branch -M main` → `git push -u origin main`
 
-### 3단계 — API 키를 비밀값으로 등록
-1. 저장소 → **Settings** → **Secrets and variables** → **Actions**
-2. **New repository secret** 클릭
-3. Name: `SARAMIN_KEY` / Secret: (1단계의 access-key 붙여넣기) → 저장
+### 3단계 — 인증키를 비밀값으로 등록
+저장소 → **Settings → Secrets and variables → Actions → New repository secret**
+- Name: `WORKNET_KEY` / Secret: (1단계 인증키) → 저장
 
 ### 4단계 — GitHub Pages 켜기
-1. 저장소 → **Settings** → **Pages**
-2. **Source**를 **GitHub Actions**로 선택
+저장소 → **Settings → Pages** → Source를 **GitHub Actions**로 선택
 
 ### 5단계 — 첫 실행
-1. 저장소 → **Actions** 탭 → `daily-job-radar` → **Run workflow** (수동 첫 실행)
-2. 끝나면 **Settings → Pages**에 표시된 주소(예: `https://haeinjob.github.io/job-radar/`)로 접속
-3. 이후로는 **매일 아침 7시(KST)에 자동 갱신**됩니다 ✅
+**Actions** 탭 → `daily-job-radar` → **Run workflow** → 끝나면 **Settings → Pages** 주소(예: `https://haeinjob.github.io/job-radar/`)로 접속.
+이후 **매일 아침 7시(KST) 자동 갱신** ✅
 
 ---
 
-## 🔧 키워드 바꾸기
-`fetch_jobs.py`의 `DIRECTIONS` 목록을 수정하면 검색 키워드가 바뀝니다.
-```python
-DIRECTIONS = [
-    ("데이터 분석가", "tier1", ["데이터 분석가", "데이터 분석"]),
-    ...
-]
-```
-수정 후 push하면 다음 실행부터 반영됩니다.
+## 내 대시보드(Netlify) "📡 레이더" 탭과 연결
+대시보드 앱은 `https://haeinjob.github.io/job-radar/jobs.json`을 읽습니다. 위 설정이 끝나 jobs.json이 게시되면, 레이더 탭에 공고가 자동으로 채워집니다.
 
-## ❓ 왜 잡코리아·직행은 자동수집을 안 하나요
-이 사이트들은 외부 개발자용 공개 API가 없습니다. 무단으로 긁어오면 (1) 이용약관 위반, (2) 사이트 구조가 바뀌면 자주 깨짐, (3) 과도한 요청 시 IP/계정 차단 위험이 있습니다. 그래서 **자동수집은 공식 API가 있는 사람인만** 하고, 나머지는 페이지 안의 **원클릭 검색 버튼**으로 똑같이 한 번에 열어볼 수 있게 했습니다. (원하면 원티드 OpenAPI, 공공데이터포털 워크넷 API도 같은 방식으로 추가 가능)
+## 키워드 바꾸기
+`fetch_jobs.py`의 `DIRECTIONS` 목록을 수정 후 push하면 다음 실행부터 반영됩니다.
+
+## 사람인 키가 나중에 승인되면
+`SARAMIN_KEY` 시크릿을 추가하고, 워크플로우의 `JOB_SOURCE`를 `saramin`으로 바꾸면 사람인 소스로 전환됩니다. (사람인이 IT/데이터 공고 커버리지가 더 넓음)
 
 ## 💰 비용
-- 사람인 API: 무료 (하루 500회, 이 스크립트는 하루 ~12회만 사용)
-- GitHub Actions: 공개 저장소 무료
-- GitHub Pages: 무료
-- **총 0원**
+워크넷 API 무료 · GitHub Actions(공개 저장소) 무료 · GitHub Pages 무료 = **총 0원**

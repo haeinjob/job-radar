@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-job-radar — 사람인 오픈 API로 국내 채용공고를 매일 수집해 정적 HTML로 만든다.
+job-radar — 국내 채용공고를 매일 수집해 정적 HTML/JSON으로 만든다.
 GitHub Actions(무료)가 하루 1번 실행하고, 결과를 GitHub Pages(무료)에 게시한다.
 
-필요 환경변수: SARAMIN_KEY  (사람인 오픈 API access-key)
-출력: public/index.html
+데이터 소스 (JOB_SOURCE 환경변수로 선택, 기본 worknet):
+  - worknet : 공공데이터/워크넷 채용정보 API   → 환경변수 WORKNET_KEY (data.go.kr/work.go.kr 인증키)
+  - saramin : 사람인 오픈 API                  → 환경변수 SARAMIN_KEY (승인 후 발급)
+
+출력: public/index.html, public/jobs.json
 """
 
 import os
@@ -13,29 +16,35 @@ import time
 import html
 import json
 import datetime as dt
+import xml.etree.ElementTree as ET
 from urllib.parse import quote
 from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 
+JOB_SOURCE  = os.environ.get("JOB_SOURCE", "worknet").strip().lower()
+WORKNET_KEY = os.environ.get("WORKNET_KEY", "").strip()
 SARAMIN_KEY = os.environ.get("SARAMIN_KEY", "").strip()
-API = "https://oapi.saramin.co.kr/job-search"
+
+WORKNET_API = "http://openapi.work.go.kr/opi/opi/opia/wantedApi.do"
+SARAMIN_API = "https://oapi.saramin.co.kr/job-search"
 
 KST = dt.timezone(dt.timedelta(hours=9))
 
 # ── 문해인 직무 방향별 검색 키워드 ────────────────────────────────
 DIRECTIONS = [
-    ("데이터 분석가",       "tier1", ["데이터 분석가", "데이터 분석"]),
-    ("AI · LLM 엔지니어",   "tier1", ["LLM", "AI 엔지니어", "생성형 AI", "RAG"]),
-    ("바이오 + AI 융합",     "tier1", ["바이오 데이터", "AI 신약", "의료 AI"]),
-    ("데이터 엔지니어",      "tier2", ["데이터 엔지니어"]),
-    ("풀스택 · 백엔드",      "tier2", ["백엔드 신입", "풀스택"]),
-    ("AI 데이터 구축·검수",  "tier3", ["데이터 라벨링", "AI 데이터"]),
+    ("데이터 분석가",       "tier1", ["데이터분석", "데이터 분석가"]),
+    ("AI · LLM 엔지니어",   "tier1", ["인공지능", "머신러닝", "AI 엔지니어"]),
+    ("바이오 + AI 융합",     "tier1", ["바이오 데이터", "신약 AI", "의료데이터"]),
+    ("데이터 엔지니어",      "tier2", ["데이터 엔지니어", "데이터 엔지니어링"]),
+    ("풀스택 · 백엔드",      "tier2", ["백엔드", "웹개발 신입"]),
+    ("AI 데이터 구축·검수",  "tier3", ["데이터 라벨링", "데이터 가공"]),
 ]
 
-COUNT_PER_KEYWORD = 30   # 키워드당 최대 공고 수 (하루 호출 = 키워드 수, 500회 한도 내)
+COUNT_PER_KEYWORD = 30   # 키워드당 최대 공고 수
 
 # ── 키워드 검색을 지원하는 외부 보드 (공개 API 없음 → 자동수집 대신 클릭 검색 버튼) ──
 LINK_BOARDS = [
+    ("사람인",     lambda k: f"https://www.saramin.co.kr/zf_user/search/recruit?searchword={quote(k)}"),
     ("잡코리아",   lambda k: f"https://www.jobkorea.co.kr/Search/?stext={quote(k)}"),
     ("원티드",     lambda k: f"https://www.wanted.co.kr/search?query={quote(k)}&tab=position"),
     ("점핏",       lambda k: f"https://www.jumpit.co.kr/search?keyword={quote(k)}"),
@@ -43,7 +52,6 @@ LINK_BOARDS = [
     ("인디드",     lambda k: f"https://kr.indeed.com/jobs?q={quote(k)}&l={quote('서울')}"),
     ("링크드인",   lambda k: f"https://www.linkedin.com/jobs/search/?keywords={quote(k)}&location={quote('South Korea')}"),
 ]
-# 키워드 파라미터가 마땅찮아 메인 페이지로 직접 가는 보드
 DIRECT_BOARDS = [
     ("직행",        "https://zighang.com/"),
     ("인디스워크",  "https://inthiswork.com/"),
@@ -51,31 +59,61 @@ DIRECT_BOARDS = [
 ]
 
 
-def fetch(keyword: str) -> list[dict]:
-    """사람인 API에서 한 키워드의 공고를 가져온다 (최신순)."""
-    url = (
-        f"{API}?access-key={quote(SARAMIN_KEY)}"
-        f"&keywords={quote(keyword)}"
-        f"&count={COUNT_PER_KEYWORD}"
-        f"&sort=pd"                      # posting date 최신순
-        f"&fields=posting-date+expiration-date"
-    )
-    req = Request(url, headers={"Accept": "application/json"})
+# ── 공통: 날짜 파싱 ─────────────────────────────────────────────────────────────
+def parse_date(s: str):
+    if not s:
+        return None
+    s = s.strip().replace(".", "-").replace("/", "-")
+    for fmt, ln in (("%Y-%m-%d", 10), ("%Y%m%d", 8), ("%Y-%m-%dT%H:%M:%S", 19)):
+        try:
+            return dt.datetime.strptime(s[:ln], fmt).replace(tzinfo=KST)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+# ── 워크넷 ──────────────────────────────────────────────────────────────────────
+def _xt(node, tag):
+    el = node.find(tag)
+    return (el.text or "").strip() if (el is not None and el.text) else ""
+
+def fetch_worknet(keyword: str) -> list[dict]:
+    url = (f"{WORKNET_API}?authKey={quote(WORKNET_KEY)}&callTp=L&returnType=XML"
+           f"&startPage=1&display={COUNT_PER_KEYWORD}&keyword={quote(keyword)}")
+    req = Request(url, headers={"Accept": "application/xml", "User-Agent": "job-radar/1.0"})
     try:
         with urlopen(req, timeout=20) as r:
-            data = json.loads(r.read().decode("utf-8"))
-    except (HTTPError, URLError, json.JSONDecodeError) as e:
-        print(f"  [경고] '{keyword}' 호출 실패: {e}", file=sys.stderr)
+            raw = r.read().decode("utf-8", "replace")
+    except (HTTPError, URLError) as e:
+        print(f"  [경고] 워크넷 '{keyword}' 호출 실패: {e}", file=sys.stderr)
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        print(f"  [경고] 워크넷 '{keyword}' XML 파싱 실패: {e} / 앞부분: {raw[:200]}", file=sys.stderr)
         return []
 
-    jobs = (data.get("jobs") or {}).get("job") or []
-    if isinstance(jobs, dict):   # 결과 1건이면 dict로 올 수 있음
-        jobs = [jobs]
-    return jobs
+    rows = []
+    for w in root.findall(".//wanted"):
+        reg = parse_date(_xt(w, "regDt"))
+        rows.append({
+            "title":      _xt(w, "title") or "(제목 없음)",
+            "company":    _xt(w, "company") or "(회사 비공개)",
+            "url":        _xt(w, "wantedInfoUrl") or _xt(w, "wantedMobileInfoUrl"),
+            "location":   _xt(w, "region"),
+            "experience": _xt(w, "career"),
+            "education":  _xt(w, "minEdubg") or _xt(w, "maxEdubg"),
+            "jobtype":    _xt(w, "empTpNm"),
+            "salary":     _xt(w, "sal") or _xt(w, "salTpNm"),
+            "deadline":   _xt(w, "closeDt"),
+            "posted":     reg,
+            "posted_ts":  int(reg.timestamp()) if reg else 0,
+        })
+    return rows
 
 
-def g(d: dict, *keys, default=""):
-    """중첩 dict 안전 접근: g(job, 'position', 'title', 'name')"""
+# ── 사람인 (백업) ───────────────────────────────────────────────────────────────
+def _g(d, *keys, default=""):
     cur = d
     for k in keys:
         if not isinstance(cur, dict):
@@ -85,45 +123,64 @@ def g(d: dict, *keys, default=""):
             return default
     return cur if cur not in (None, "") else default
 
-
-def parse(job: dict, direction: str, tier: str) -> dict:
-    pos = job.get("position", {}) if isinstance(job, dict) else {}
-    ts = job.get("posting-timestamp") or job.get("opening-timestamp") or "0"
+def fetch_saramin(keyword: str) -> list[dict]:
+    url = (f"{SARAMIN_API}?access-key={quote(SARAMIN_KEY)}&keywords={quote(keyword)}"
+           f"&count={COUNT_PER_KEYWORD}&sort=pd&fields=posting-date+expiration-date")
+    req = Request(url, headers={"Accept": "application/json"})
     try:
-        posted = dt.datetime.fromtimestamp(int(ts), KST)
-    except (ValueError, TypeError, OSError):
-        posted = None
-    return {
-        "title":     g(pos, "title") or "(제목 없음)",
-        "company":   g(job, "company", "detail", "name") or "(회사 비공개)",
-        "url":       job.get("url", ""),
-        "location":  g(pos, "location", "name"),
-        "experience": g(pos, "experience-level", "name"),
-        "education": g(pos, "required-education-level", "name"),
-        "jobtype":   g(pos, "job-type", "name"),
-        "salary":    g(job, "salary", "name"),
-        "posted":    posted,
-        "posted_ts": int(ts) if str(ts).isdigit() else 0,
-        "direction": direction,
-        "tier":      tier,
-    }
+        with urlopen(req, timeout=20) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except (HTTPError, URLError, json.JSONDecodeError) as e:
+        print(f"  [경고] 사람인 '{keyword}' 호출 실패: {e}", file=sys.stderr)
+        return []
+    jobs = (data.get("jobs") or {}).get("job") or []
+    if isinstance(jobs, dict):
+        jobs = [jobs]
+    rows = []
+    for j in jobs:
+        pos = j.get("position", {}) if isinstance(j, dict) else {}
+        ts = j.get("posting-timestamp") or "0"
+        posted = dt.datetime.fromtimestamp(int(ts), KST) if str(ts).isdigit() and ts != "0" else None
+        rows.append({
+            "title":      _g(pos, "title") or "(제목 없음)",
+            "company":    _g(j, "company", "detail", "name") or "(회사 비공개)",
+            "url":        j.get("url", ""),
+            "location":   _g(pos, "location", "name"),
+            "experience": _g(pos, "experience-level", "name"),
+            "education":  _g(pos, "required-education-level", "name"),
+            "jobtype":    _g(pos, "job-type", "name"),
+            "salary":     _g(j, "salary", "name"),
+            "deadline":   "",
+            "posted":     posted,
+            "posted_ts":  int(ts) if str(ts).isdigit() else 0,
+        })
+    return rows
 
+
+# ── 소스 선택 + 수집 ────────────────────────────────────────────────────────────
+def source_ready():
+    if JOB_SOURCE == "saramin":
+        return bool(SARAMIN_KEY), "SARAMIN_KEY", "사람인"
+    return bool(WORKNET_KEY), "WORKNET_KEY", "워크넷"
+
+def fetch_one(keyword):
+    return fetch_saramin(keyword) if JOB_SOURCE == "saramin" else fetch_worknet(keyword)
 
 def collect() -> list[dict]:
-    seen = set()
-    out = []
+    seen, out = set(), []
     for name, tier, keywords in DIRECTIONS:
         for kw in keywords:
             print(f"· {name} ← '{kw}'")
-            for job in fetch(kw):
-                u = job.get("url", "")
-                key = u or json.dumps(job, sort_keys=True)[:200]
-                if key in seen:
+            for job in fetch_one(kw):
+                key = job.get("url") or (job.get("title", "") + job.get("company", ""))
+                if not key or key in seen:
                     continue
                 seen.add(key)
-                out.append(parse(job, name, tier))
-            time.sleep(0.3)  # API 예의
-    out.sort(key=lambda j: j["posted_ts"], reverse=True)
+                job["direction"] = name
+                job["tier"] = tier
+                out.append(job)
+            time.sleep(0.3)
+    out.sort(key=lambda j: j.get("posted_ts", 0), reverse=True)
     return out
 
 
@@ -138,7 +195,7 @@ def days_label(posted, now):
     return (f"{delta}일 전", "")
 
 
-# ── HTML 생성 ──────────────────────────────────────────────────────
+# ── HTML ────────────────────────────────────────────────────────────────────────
 CSS = """
 :root{--bg:#0f1115;--card:#1a1e27;--card2:#222734;--line:#2c3242;--text:#e7ebf3;
 --sub:#9aa4b8;--accent:#ffb86b;--accent2:#7cc4ff;--good:#6ee7a8}
@@ -154,8 +211,11 @@ padding:10px 16px;background:linear-gradient(90deg,#1c2230,#191d27);border:1px s
 .dir::after{content:"";flex:1;height:1px;background:var(--line)}
 .dir .badge{font-size:10px;padding:2px 8px;border-radius:6px}
 .t1{background:#3a2c18;color:var(--accent)}.t2{background:#16304a;color:var(--accent2)}.t3{background:#2a2f3b;color:var(--sub)}
+.extrow{font-size:12px;color:var(--sub);margin:2px 0 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.ext{background:var(--card2);border:1px solid var(--line);border-radius:8px;padding:4px 10px;color:var(--text);font-size:12px}
+.ext:hover{background:var(--accent2);color:#04121f;border-color:var(--accent2)}
 .job{display:block;background:var(--card);border:1px solid var(--line);border-left:3px solid var(--line);
-border-radius:12px;padding:13px 16px;margin-bottom:9px;transition:.12s}
+border-radius:12px;padding:13px 16px;margin-bottom:9px}
 .job:hover{border-color:#3a4255;background:var(--card2)}
 .job.new{border-left-color:var(--good)}
 .job .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -167,102 +227,89 @@ border-radius:12px;padding:13px 16px;margin-bottom:9px;transition:.12s}
 .job .tag{font-size:11px;color:var(--sub);background:#262c3a;border-radius:6px;padding:2px 8px}
 .job .tag.exp{color:var(--good);background:#1d3a28}
 .empty{color:var(--sub);font-size:13px;padding:10px 0}
-.extrow{font-size:12px;color:var(--sub);margin:2px 0 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.ext{background:var(--card2);border:1px solid var(--line);border-radius:8px;padding:4px 10px;color:var(--text);font-size:12px}
-.ext:hover{background:var(--accent2);color:#04121f;border-color:var(--accent2)}
 footer{color:var(--sub);font-size:11.5px;text-align:center;margin-top:30px;line-height:1.7}
 """
 
-
-def render(jobs: list[dict], now: dt.datetime) -> str:
+def render(jobs, now, source_label):
     parts = [
         "<!DOCTYPE html><html lang='ko'><head><meta charset='UTF-8'>",
         "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-        "<meta http-equiv='refresh' content='3600'>",  # 1시간마다 새로고침
+        "<meta http-equiv='refresh' content='3600'>",
         "<title>문해인 · 채용 레이더</title>",
         f"<style>{CSS}</style></head><body>",
         "<h1><span class='s'>✺</span> 문해인 · 채용 레이더</h1>",
-        "<div class='tagline'>국내 공고를 매일 자동 수집 (사람인 API) · 직무 방향별 최신순</div>",
+        f"<div class='tagline'>국내 공고를 매일 자동 수집 ({source_label}) · 직무 방향별 최신순</div>",
         f"<div class='meta'><div>마지막 업데이트 <b>{now.strftime('%Y.%m.%d %H:%M')} KST</b></div>"
         f"<div>총 <b>{len(jobs)}</b>건 수집</div></div>",
     ]
-
     tier_badge = {"tier1": ("t1", "최우선"), "tier2": ("t2", "Tier 2"), "tier3": ("t3", "진입용")}
-
     for name, tier, keywords in DIRECTIONS:
-        group = [j for j in jobs if j["direction"] == name]
+        group = [j for j in jobs if j.get("direction") == name]
         cls, label = tier_badge.get(tier, ("t3", ""))
         parts.append(f"<div class='dir'>{html.escape(name)}"
                      f"<span class='badge {cls}'>{label}</span>"
-                     f"<span style='font-weight:400;color:#6b7280;letter-spacing:0'>&nbsp;사람인 {len(group)}건</span></div>")
-
-        # 다른 사이트에서 같은 직무 보기 (원클릭 검색 버튼)
+                     f"<span style='font-weight:400;color:#6b7280;letter-spacing:0'>&nbsp;{len(group)}건</span></div>")
         kw = keywords[0]
         ext = "".join(f"<a class='ext' href='{html.escape(b[1](kw))}' target='_blank'>{b[0]}</a>" for b in LINK_BOARDS)
         ext += "".join(f"<a class='ext' href='{html.escape(u)}' target='_blank'>{n} ↗</a>" for n, u in DIRECT_BOARDS)
         parts.append(f"<div class='extrow'>🔎 다른 사이트에서 '<b>{html.escape(kw)}</b>' 보기: {ext}</div>")
-
         if not group:
-            parts.append("<div class='empty'>오늘은 새 공고가 안 보여요. 내일 다시 확인됩니다.</div>")
+            parts.append("<div class='empty'>오늘은 새 공고가 안 보여요. 위 버튼으로 직접 확인해보세요.</div>")
             continue
         for j in group[:25]:
-            when, newcls = days_label(j["posted"], now)
+            when, newcls = days_label(j.get("posted"), now)
             tags = []
-            if j["location"]:   tags.append(f"<span class='tag'>📍 {html.escape(j['location'])}</span>")
-            if j["experience"]: tags.append(f"<span class='tag exp'>{html.escape(j['experience'])}</span>")
-            if j["education"]:  tags.append(f"<span class='tag'>{html.escape(j['education'])}</span>")
-            if j["jobtype"]:    tags.append(f"<span class='tag'>{html.escape(j['jobtype'])}</span>")
-            if j["salary"]:     tags.append(f"<span class='tag'>💰 {html.escape(j['salary'])}</span>")
+            if j.get("location"):   tags.append(f"<span class='tag'>📍 {html.escape(j['location'])}</span>")
+            if j.get("experience"): tags.append(f"<span class='tag exp'>{html.escape(j['experience'])}</span>")
+            if j.get("education"):  tags.append(f"<span class='tag'>{html.escape(j['education'])}</span>")
+            if j.get("jobtype"):    tags.append(f"<span class='tag'>{html.escape(j['jobtype'])}</span>")
+            if j.get("salary"):     tags.append(f"<span class='tag'>💰 {html.escape(j['salary'])}</span>")
             parts.append(
-                f"<a class='job {newcls}' href='{html.escape(j['url'])}' target='_blank'>"
+                f"<a class='job {newcls}' href='{html.escape(j.get('url',''))}' target='_blank'>"
                 f"<div class='top'><div class='title'>{html.escape(j['title'])}</div>"
                 f"<div class='when {newcls}'>{when}</div></div>"
                 f"<div class='co'>{html.escape(j['company'])}</div>"
                 f"<div class='tags'>{''.join(tags)}</div></a>"
             )
-
     parts.append(
-        "<footer>출처: 사람인 오픈 API · GitHub Actions가 매일 자동 갱신 · "
-        "공고를 누르면 사람인 원문으로 이동합니다<br>"
-        "키워드를 바꾸려면 fetch_jobs.py의 DIRECTIONS를 수정하세요</footer>"
-        "</body></html>"
+        f"<footer>출처: {source_label} 오픈 API · GitHub Actions가 매일 자동 갱신 · "
+        "공고를 누르면 원문으로 이동합니다<br>키워드는 fetch_jobs.py의 DIRECTIONS에서 수정</footer></body></html>"
     )
     return "".join(parts)
 
 
-def render_setup_needed() -> str:
-    return (
-        "<!DOCTYPE html><html lang='ko'><head><meta charset='UTF-8'>"
-        f"<style>{CSS}</style></head><body>"
-        "<h1><span class='s'>✺</span> 채용 레이더 — 설정 필요</h1>"
-        "<div class='tagline'>SARAMIN_KEY가 설정되지 않았습니다.</div>"
-        "<div class='empty'>GitHub 저장소 → Settings → Secrets and variables → Actions 에서 "
-        "<b>SARAMIN_KEY</b> 시크릿을 추가하세요. (사람인 오픈 API access-key)<br>"
-        "키 발급: https://oapi.saramin.co.kr/join</div></body></html>"
-    )
+def render_setup_needed(key_name, source_label):
+    guide = ("워크넷 인증키: work.go.kr 또는 data.go.kr(데이터 3038225)에서 발급 — 보통 신청 즉시/수시간 내"
+             if source_label == "워크넷" else "사람인 키: oapi.saramin.co.kr/join 신청 후 승인")
+    return ("<!DOCTYPE html><html lang='ko'><head><meta charset='UTF-8'>"
+            f"<style>{CSS}</style></head><body>"
+            "<h1><span class='s'>✺</span> 채용 레이더 — 설정 필요</h1>"
+            f"<div class='tagline'>{key_name}가 설정되지 않았습니다.</div>"
+            f"<div class='empty'>GitHub 저장소 → Settings → Secrets and variables → Actions 에서 "
+            f"<b>{key_name}</b> 시크릿을 추가하세요.<br>{guide}</div></body></html>")
 
 
 def main():
     os.makedirs("public", exist_ok=True)
     now = dt.datetime.now(KST)
+    ready, key_name, source_label = source_ready()
 
-    if not SARAMIN_KEY:
-        print("[오류] SARAMIN_KEY 환경변수가 없습니다. 설정 안내 페이지를 생성합니다.", file=sys.stderr)
+    if not ready:
+        print(f"[오류] {key_name} 없음 — 설정 안내 페이지 생성", file=sys.stderr)
         with open("public/index.html", "w", encoding="utf-8") as f:
-            f.write(render_setup_needed())
+            f.write(render_setup_needed(key_name, source_label))
         return
 
-    print("채용공고 수집 시작...")
+    print(f"채용공고 수집 시작 (소스: {source_label})...")
     jobs = collect()
     print(f"총 {len(jobs)}건 수집 완료")
 
     with open("public/index.html", "w", encoding="utf-8") as f:
-        f.write(render(jobs, now))
-    # 데이터도 JSON으로 보관 (선택)
+        f.write(render(jobs, now, source_label))
     with open("public/jobs.json", "w", encoding="utf-8") as f:
-        json.dump([{**j, "posted": j["posted"].isoformat() if j["posted"] else None} for j in jobs],
+        json.dump([{**j, "posted": j["posted"].isoformat() if j.get("posted") else None} for j in jobs],
                   f, ensure_ascii=False, indent=2)
-    print("public/index.html 생성 완료")
+    print("public/index.html · public/jobs.json 생성 완료")
 
 
 if __name__ == "__main__":

@@ -29,8 +29,10 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 채용공고 수집 (사람인 API)
+      - name: 채용공고 수집 (워크넷 API)
         env:
+          JOB_SOURCE: worknet
+          WORKNET_KEY: ${{ secrets.WORKNET_KEY }}
           SARAMIN_KEY: ${{ secrets.SARAMIN_KEY }}
         run: python fetch_jobs.py
 
