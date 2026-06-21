@@ -32,15 +32,16 @@ KST = dt.timezone(dt.timedelta(hours=9))
 
 # ── 문해인 직무 방향별 검색 키워드 ────────────────────────────────
 DIRECTIONS = [
-    ("데이터 분석가",       "tier1", ["데이터분석", "데이터 분석가"]),
-    ("AI · LLM 엔지니어",   "tier1", ["인공지능", "머신러닝", "AI 엔지니어"]),
-    ("바이오 + AI 융합",     "tier1", ["바이오 데이터", "신약 AI", "의료데이터"]),
-    ("데이터 엔지니어",      "tier2", ["데이터 엔지니어", "데이터 엔지니어링"]),
-    ("풀스택 · 백엔드",      "tier2", ["백엔드", "웹개발 신입"]),
-    ("AI 데이터 구축·검수",  "tier3", ["데이터 라벨링", "데이터 가공"]),
+    ("데이터 분석가",       "tier1", ["데이터분석", "데이터 분석가", "데이터 애널리스트", "BI", "데이터 시각화", "비즈니스 분석"]),
+    ("AI · LLM 엔지니어",   "tier1", ["인공지능", "머신러닝", "AI 엔지니어", "LLM", "딥러닝", "생성형 AI", "자연어처리"]),
+    ("바이오 + AI 융합",     "tier1", ["바이오 데이터", "신약 AI", "의료데이터", "바이오인포매틱스", "헬스케어 데이터", "디지털 헬스"]),
+    ("데이터 엔지니어",      "tier2", ["데이터 엔지니어", "데이터 엔지니어링", "ETL", "데이터 파이프라인", "빅데이터"]),
+    ("풀스택 · 백엔드",      "tier2", ["백엔드", "웹개발 신입", "풀스택", "파이썬 개발", "프론트엔드 신입"]),
+    ("AI 데이터 구축·검수",  "tier3", ["데이터 라벨링", "데이터 가공", "AI 학습데이터", "데이터 검수", "데이터 큐레이션"]),
 ]
 
-COUNT_PER_KEYWORD = 30   # 키워드당 최대 공고 수
+COUNT_PER_KEYWORD = 50   # 키워드·페이지당 건수
+PAGES = 2                # 키워드당 가져올 페이지 수 (값을 올리면 더 많은 공고 — 단 API 호출량↑)
 
 # ── 키워드 검색을 지원하는 외부 보드 (공개 API 없음 → 자동수집 대신 클릭 검색 버튼) ──
 LINK_BOARDS = [
@@ -77,9 +78,9 @@ def _xt(node, tag):
     el = node.find(tag)
     return (el.text or "").strip() if (el is not None and el.text) else ""
 
-def fetch_worknet(keyword: str) -> list[dict]:
+def fetch_worknet(keyword: str, page: int = 1) -> list[dict]:
     url = (f"{WORKNET_API}?authKey={quote(WORKNET_KEY)}&callTp=L&returnType=XML"
-           f"&startPage=1&display={COUNT_PER_KEYWORD}&keyword={quote(keyword)}")
+           f"&startPage={page}&display={COUNT_PER_KEYWORD}&keyword={quote(keyword)}")
     req = Request(url, headers={"Accept": "application/xml", "User-Agent": "job-radar/1.0"})
     try:
         with urlopen(req, timeout=20) as r:
@@ -123,9 +124,9 @@ def _g(d, *keys, default=""):
             return default
     return cur if cur not in (None, "") else default
 
-def fetch_saramin(keyword: str) -> list[dict]:
+def fetch_saramin(keyword: str, page: int = 1) -> list[dict]:
     url = (f"{SARAMIN_API}?access-key={quote(SARAMIN_KEY)}&keywords={quote(keyword)}"
-           f"&count={COUNT_PER_KEYWORD}&sort=pd&fields=posting-date+expiration-date")
+           f"&start={page-1}&count={COUNT_PER_KEYWORD}&sort=pd&fields=posting-date+expiration-date")
     req = Request(url, headers={"Accept": "application/json"})
     try:
         with urlopen(req, timeout=20) as r:
@@ -157,29 +158,47 @@ def fetch_saramin(keyword: str) -> list[dict]:
     return rows
 
 
-# ── 소스 선택 + 수집 ────────────────────────────────────────────────────────────
-def source_ready():
-    if JOB_SOURCE == "saramin":
-        return bool(SARAMIN_KEY), "SARAMIN_KEY", "사람인"
-    return bool(WORKNET_KEY), "WORKNET_KEY", "워크넷"
+# ── 소스 선택 (키가 있는 소스를 전부 사용, 기본 all) ─────────────────────────────
+def active_sources():
+    """사용할 (라벨, fetch함수) 목록. JOB_SOURCE로 강제 지정 가능, 기본은 키 있는 소스 전부."""
+    srcs = []
+    if JOB_SOURCE == "worknet":
+        if WORKNET_KEY: srcs.append(("워크넷", fetch_worknet))
+    elif JOB_SOURCE == "saramin":
+        if SARAMIN_KEY: srcs.append(("사람인", fetch_saramin))
+    else:  # all (기본)
+        if WORKNET_KEY: srcs.append(("워크넷", fetch_worknet))
+        if SARAMIN_KEY: srcs.append(("사람인", fetch_saramin))
+    return srcs
 
-def fetch_one(keyword):
-    return fetch_saramin(keyword) if JOB_SOURCE == "saramin" else fetch_worknet(keyword)
+def _norm_key(j):
+    """회사명+제목으로 중복 판별 (소스가 달라도 같은 공고면 1건)."""
+    c = (j.get("company") or "").strip().replace(" ", "")
+    t = (j.get("title") or "").strip().replace(" ", "")
+    base = (c + "|" + t).lower()
+    return base if (c or t) else (j.get("url") or "")
 
 def collect() -> list[dict]:
     seen, out = set(), []
+    sources = active_sources()
     for name, tier, keywords in DIRECTIONS:
         for kw in keywords:
             print(f"· {name} ← '{kw}'")
-            for job in fetch_one(kw):
-                key = job.get("url") or (job.get("title", "") + job.get("company", ""))
-                if not key or key in seen:
-                    continue
-                seen.add(key)
-                job["direction"] = name
-                job["tier"] = tier
-                out.append(job)
-            time.sleep(0.3)
+            for label, fn in sources:
+                for page in range(1, PAGES + 1):
+                    rows = fn(kw, page)
+                    for job in rows:
+                        nk = _norm_key(job)
+                        if not nk or nk in seen:
+                            continue
+                        seen.add(nk)
+                        job["direction"] = name
+                        job["tier"] = tier
+                        job["source"] = label
+                        out.append(job)
+                    time.sleep(0.25)
+                    if len(rows) < COUNT_PER_KEYWORD:
+                        break  # 마지막 페이지면 다음 페이지 호출 생략
     out.sort(key=lambda j: j.get("posted_ts", 0), reverse=True)
     return out
 
@@ -292,14 +311,15 @@ def render_setup_needed(key_name, source_label):
 def main():
     os.makedirs("public", exist_ok=True)
     now = dt.datetime.now(KST)
-    ready, key_name, source_label = source_ready()
+    sources = active_sources()
 
-    if not ready:
-        print(f"[오류] {key_name} 없음 — 설정 안내 페이지 생성", file=sys.stderr)
+    if not sources:
+        print("[오류] 사용 가능한 인증키 없음 — 설정 안내 페이지 생성", file=sys.stderr)
         with open("public/index.html", "w", encoding="utf-8") as f:
-            f.write(render_setup_needed(key_name, source_label))
+            f.write(render_setup_needed("WORKNET_KEY", "워크넷"))
         return
 
+    source_label = " + ".join(s[0] for s in sources)
     print(f"채용공고 수집 시작 (소스: {source_label})...")
     jobs = collect()
     print(f"총 {len(jobs)}건 수집 완료")

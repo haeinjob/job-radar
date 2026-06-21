@@ -47,8 +47,16 @@ git push
 ## 키워드 바꾸기
 `fetch_jobs.py`의 `DIRECTIONS` 목록을 수정 후 push하면 다음 실행부터 반영됩니다.
 
-## 사람인 키가 나중에 승인되면
-`SARAMIN_KEY` 시크릿을 추가하고, 워크플로우의 `JOB_SOURCE`를 `saramin`으로 바꾸면 사람인 소스로 전환됩니다. (사람인이 IT/데이터 공고 커버리지가 더 넓음)
+## 더 많은 공고 — 멀티소스 (자동)
+기본값은 **키가 등록된 소스를 전부 동시에 수집**합니다(`JOB_SOURCE=all`). 그래서:
+- 지금은 `WORKNET_KEY`만 → 워크넷 수집
+- 나중에 `SARAMIN_KEY` 시크릿만 추가하면 → **워크넷 + 사람인 동시 수집**(회사명+제목으로 중복 자동 제거). 사람인이 IT/데이터 커버리지가 넓어 공고가 크게 늘어남.
+- 특정 소스만 쓰려면 워크플로우 env에 `JOB_SOURCE: worknet`(또는 `saramin`).
+
+**수집량 조절**: `fetch_jobs.py`에서
+- `DIRECTIONS` — 직무별 검색어(현재 직무당 5~7개) 추가하면 커버리지↑
+- `PAGES`(현재 2) — 키워드당 가져올 페이지 수, 올리면 더 깊게 수집(API 호출량↑)
+- `COUNT_PER_KEYWORD`(현재 50) — 페이지당 건수
 
 ## 💰 비용
 워크넷 API 무료 · GitHub Actions(공개 저장소) 무료 · GitHub Pages 무료 = **총 0원**
